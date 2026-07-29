@@ -15,37 +15,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Input Device: {}", input_device.name()?);
     println!("Output Device: {}", output_device.name()?);
 
-    let sample_rate = cpal::SampleRate(48000);
-    let buffer_size = cpal::BufferSize::Fixed(256);
+    // 1. Get the hardware's exact supported native defaults
+    let input_config = input_device.default_input_config()?;
+    let output_config = output_device.default_output_config()?;
 
-    let stream_config = cpal::StreamConfig {
-        channels: 1,
-        sample_rate,
-        buffer_size,
-    };
+    println!(
+        "Input: {} Hz, {} channels",
+        input_config.sample_rate().0,
+        input_config.channels()
+    );
+    println!(
+        "Output: {} Hz, {} channels",
+        output_config.sample_rate().0,
+        output_config.channels()
+    );
 
-    // Calculate buffer size for ~20ms latency
-    let latency_samples = (sample_rate.0 as f32 * 0.020) as usize;
+    let input_channels = input_config.channels() as usize;
+    let output_channels = output_config.channels() as usize;
 
-    // Use HeapRb instead of RingBuffer
+    // 2. Convert to standard StreamConfig for CPAL
+    let input_stream_config: cpal::StreamConfig = input_config.into();
+    let output_stream_config: cpal::StreamConfig = output_config.into();
+
+    // 3. Size the ring buffer for ~25ms latency using output channels
+    let sample_rate = output_stream_config.sample_rate.0;
+    let latency_samples = (sample_rate as f32 * 0.025) as usize * output_channels;
+
     let ring = HeapRb::<f32>::new(latency_samples);
     let (mut producer, mut consumer) = ring.split();
 
-    // Input Stream (Mic -> Ring Buffer)
+    // 4. Build Input Stream
     let input_stream = input_device.build_input_stream(
-        &stream_config,
+        &input_stream_config,
         move |data: &[f32], _: &cpal::InputCallbackInfo| {
-            for &sample in data {
-                let _ = producer.push(sample);
+            if input_channels == 1 && output_channels == 2 {
+                // If mic is Mono and headphones are Stereo, duplicate each sample for Left & Right
+                for &sample in data {
+                    let _ = producer.push(sample);
+                    let _ = producer.push(sample);
+                }
+            } else {
+                for &sample in data {
+                    let _ = producer.push(sample);
+                }
             }
         },
         |err| eprintln!("Input stream error: {}", err),
         None,
     )?;
 
-    // Output Stream (Ring Buffer -> Speaker)
+    // 5. Build Output Stream
     let output_stream = output_device.build_output_stream(
-        &stream_config,
+        &output_stream_config,
         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
             for sample in data.iter_mut() {
                 *sample = consumer.pop().unwrap_or(0.0);
@@ -55,10 +76,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     )?;
 
+    // 6. Play streams
     input_stream.play()?;
     output_stream.play()?;
 
-    println!("\nStreaming mic to speaker... Press Ctrl+C to stop.");
+    println!("\nStreaming USB mic to speaker... Press Ctrl+C to stop.");
 
     loop {
         std::thread::sleep(Duration::from_secs(1));
